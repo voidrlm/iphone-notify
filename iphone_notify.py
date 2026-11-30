@@ -591,9 +591,23 @@ class AmsSession:
             return False
         self.attempts += 1
         log.debug("AMS found on %s, subscribing", self.dev_path)
+        self._load_cached_commands()
         self.rc.StartNotify(reply_handler=lambda: None, error_handler=lambda e: None)
         self.eu.StartNotify(reply_handler=lambda: self._subscribe(0), error_handler=self._error)
         return False
+
+    def _load_cached_commands(self):
+        """On reconnect BlueZ restores the subscription itself, so the phone can send
+        its command list before this session exists, and only resends it when it
+        changes. BlueZ keeps the last value, so start from that."""
+        try:
+            props = dbus.Interface(self.app.bus.get_object(BLUEZ, self.rc_path), PROPS_IFACE)
+            cached = bytes(props.Get(CHAR_IFACE, "Value"))
+        except dbus.DBusException:
+            return
+        if cached and not self.commands:
+            self.commands = set(cached)
+            log.debug("AMS commands (cached): %s", sorted(self.commands))
 
     def _subscribe(self, index):
         """Ask for updates on each entity in turn (one write per entity)."""

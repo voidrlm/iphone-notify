@@ -155,7 +155,10 @@ const MediaItem = GObject.registerClass({
     }
 
     _can(command) {
-        return (this._media.commands ?? []).includes(command);
+        // An empty list means it hasn't arrived from the phone, not that nothing
+        // works; let the phone ignore what it doesn't support.
+        const commands = this._media.commands ?? [];
+        return commands.length === 0 || commands.includes(command);
     }
 
     _playCommand() {
@@ -186,7 +189,7 @@ const MediaItem = GObject.registerClass({
             this._setEnabled(this._buttons[key], this._can(key));
         // Only podcast-style players skip by a few seconds; hide rather than grey out.
         for (const key of ['skip-backward', 'skip-forward'])
-            this._buttons[key].visible = this._can(key);
+            this._buttons[key].visible = (this._media.commands ?? []).includes(key);
 
         this._setChecked(this._buttons.shuffle, (media.shuffle ?? 0) !== 0);
         this._setChecked(this._buttons.repeat, (media.repeat ?? 0) !== 0);
