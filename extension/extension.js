@@ -1,21 +1,24 @@
-import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
-import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import Pango from 'gi://Pango';
-import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 
-// The Bluetooth/ANCS work lives in the iphone-notify daemon (a systemd user
-// service). This extension is only its UI, talking to it over the session bus.
+import {IPhoneButton, PHONE_ICON, fillRecent} from './panel.js';
+
+// The Bluetooth work (ANCS notifications, AMS media control) lives in the
+// iphone-notify daemon (a systemd user service). This extension is only its
+// UI, talking to it over the session bus.
 const BUS_NAME = 'io.github.arjun.iPhoneNotify';
 const OBJ_PATH = '/io/github/arjun/iPhoneNotify';
 const UNIT = 'iphone-notify.service';
-const RECENT_SHOWN = 5;
+const STATUS_AREA_ID = 'iphone-notify';
+
+// GTypes can't be re-registered, so give each load unique names; this lets
+// the extension be reloaded in a running session without logging out.
+const TYPE_SUFFIX = Date.now();
 
 const DaemonProxy = Gio.DBusProxy.makeProxyWrapper(`
 <node>
@@ -26,26 +29,28 @@ const DaemonProxy = Gio.DBusProxy.makeProxyWrapper(`
     <method name="GetRecent"><arg type="a(sssx)" direction="out"/></method>
     <method name="StartPairing"/>
     <method name="StopPairing"/>
+    <method name="GetMedia"><arg type="a{sv}" direction="out"/></method>
+    <method name="MediaCommand"><arg type="s" direction="in"/></method>
+    <method name="SetVolume"><arg type="d" direction="in"/></method>
+    <method name="GetBattery"><arg type="i" direction="out"/></method>
     <signal name="StateChanged"><arg type="s"/><arg type="s"/><arg type="b"/></signal>
     <signal name="PairingCode"><arg type="u"/></signal>
     <signal name="NotificationReceived">
       <arg type="s"/><arg type="s"/><arg type="s"/><arg type="x"/>
     </signal>
+    <signal name="MediaChanged"><arg type="a{sv}"/></signal>
+    <signal name="BatteryChanged"><arg type="i"/></signal>
   </interface>
 </node>`);
 
-const PHONE_ICON = new Gio.ThemedIcon({
-    names: ['phone-apple-iphone-symbolic', 'phone-symbolic'],
-});
-
-function fmtTime(ts) {
-    const dt = GLib.DateTime.new_from_unix_local(Number(ts));
-    const now = GLib.DateTime.new_now_local();
-    return dt.format(dt.get_day_of_year() === now.get_day_of_year() ? '%H:%M' : '%b %e');
+/** a{sv} arrives as {key: GLib.Variant}; turn it into plain values. */
+function unpackDict(dict) {
+    return Object.fromEntries(Object.entries(dict).map(([k, v]) => [k, v.recursiveUnpack()]));
 }
 
-const IPhoneToggle = GObject.registerClass(
-class IPhoneToggle extends QuickMenuToggle {
+const IPhoneToggle = GObject.registerClass({
+    GTypeName: `IPhoneNotifyToggle${TYPE_SUFFIX}`,
+}, class IPhoneToggle extends QuickMenuToggle {
     _init(indicator) {
         super._init({title: 'iPhone', gicon: PHONE_ICON, toggleMode: false});
         this._indicator = indicator;
@@ -81,26 +86,7 @@ class IPhoneToggle extends QuickMenuToggle {
     }
 
     setRecent(items) {
-        this._recentSection.removeAll();
-        if (!items.length) {
-            this._recentSection.addMenuItem(
-                new PopupMenu.PopupMenuItem('No notifications yet', {reactive: false}));
-            return;
-        }
-        for (const [app, title, body, ts] of items.slice(0, RECENT_SHOWN)) {
-            const item = new PopupMenu.PopupBaseMenuItem({reactive: false});
-            const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true,
-                style_class: 'iphone-notify-recent'});
-            const head = new St.Label({text: `${app} · ${fmtTime(ts)}`,
-                style_class: 'iphone-notify-recent-app'});
-            const text = new St.Label({text: [title, body].filter(Boolean).join(' — ') || app,
-                style_class: 'iphone-notify-recent-text'});
-            text.clutterText.ellipsize = Pango.EllipsizeMode.END;
-            box.add_child(head);
-            box.add_child(text);
-            item.add_child(box);
-            this._recentSection.addMenuItem(item);
-        }
+        fillRecent(this._recentSection, items);
     }
 
     _sync() {
@@ -137,7 +123,7 @@ class IPhoneToggle extends QuickMenuToggle {
         this._hintItem.visible = hint !== null;
         this._hintItem.label.text = hint ?? '';
 
-        this._indicator.setConnected(running && status === 'connected');
+        this._indicator.setConnected(running && status === 'connected', device);
     }
 
     _togglePairing() {
@@ -165,13 +151,22 @@ class IPhoneToggle extends QuickMenuToggle {
     }
 });
 
-const IPhoneIndicator = GObject.registerClass(
-class IPhoneIndicator extends SystemIndicator {
+const IPhoneIndicator = GObject.registerClass({
+    GTypeName: `IPhoneNotifyIndicator${TYPE_SUFFIX}`,
+}, class IPhoneIndicator extends SystemIndicator {
     _init() {
         super._init();
-        this._icon = this._addIndicator();
-        this._icon.gicon = PHONE_ICON;
-        this._icon.visible = false;
+
+        // The top-bar icon is its own button (shown while the phone is
+        // connected) so clicking it opens the music controls.
+        this._button = new IPhoneButton({
+            command: name => this.callDaemon('MediaCommand', name),
+            setVolume: volume => this.callDaemon('SetVolume', volume),
+        });
+        this._button.visible = false;
+        const quickSettings = Main.panel.statusArea.quickSettings?.container;
+        const index = Main.panel._rightBox.get_children().indexOf(quickSettings);
+        Main.panel.addToStatusArea(STATUS_AREA_ID, this._button, Math.max(index, 0), 'right');
 
         this._toggle = new IPhoneToggle(this);
         this.quickSettingsItems.push(this._toggle);
@@ -197,6 +192,10 @@ class IPhoneIndicator extends SystemIndicator {
             proxy.connectSignal('PairingCode', (_p, _s, [code]) =>
                 this._toggle.setPairingCode(code)),
             proxy.connectSignal('NotificationReceived', () => this._refreshRecent()),
+            proxy.connectSignal('MediaChanged', (_p, _s, [media]) =>
+                this._button?.setMedia(unpackDict(media))),
+            proxy.connectSignal('BatteryChanged', (_p, _s, [percentage]) =>
+                this._button?.setBattery(percentage)),
         ];
         this._ownerId = proxy.connect('notify::g-name-owner', () => this._refresh());
         this._refresh();
@@ -204,8 +203,11 @@ class IPhoneIndicator extends SystemIndicator {
 
     async _refresh() {
         if (!this._proxy?.g_name_owner) {
-            this._toggle.setState({running: false, status: 'waiting', device: '', pairing: false});
-            this._toggle.setRecent([]);
+            this._toggle?.setState({running: false, status: 'waiting', device: '', pairing: false});
+            this._toggle?.setRecent([]);
+            this._button?.setRecent([]);
+            this._button?.setMedia({});
+            this._button?.setBattery(-1);
             return;
         }
         try {
@@ -215,23 +217,43 @@ class IPhoneIndicator extends SystemIndicator {
         } catch (e) {
             logError(e, 'iphone-notify: GetState');
         }
+        await this._refreshMedia();
     }
 
     async _refreshRecent() {
         try {
             const [items] = await this._proxy.GetRecentAsync();
             this._toggle?.setRecent(items);
+            this._button?.setRecent(items);
         } catch (e) {
             logError(e, 'iphone-notify: GetRecent');
         }
     }
 
-    callDaemon(method) {
-        this._proxy?.[`${method}Async`]().catch(e => logError(e, `iphone-notify: ${method}`));
+    async _refreshMedia() {
+        try {
+            const [media] = await this._proxy.GetMediaAsync();
+            this._button?.setMedia(unpackDict(media));
+            const [percentage] = await this._proxy.GetBatteryAsync();
+            this._button?.setBattery(percentage);
+        } catch (e) {
+            // A daemon from before media control was added doesn't have these.
+            if (!e.matches?.(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD))
+                logError(e, 'iphone-notify: GetMedia');
+            this._button?.setMedia({});
+            this._button?.setBattery(-1);
+        }
     }
 
-    setConnected(connected) {
-        this._icon.visible = connected;
+    callDaemon(method, ...args) {
+        this._proxy?.[`${method}Async`](...args).catch(e => logError(e, `iphone-notify: ${method}`));
+    }
+
+    setConnected(connected, device) {
+        this._button.visible = connected;
+        this._button.setDevice(device);
+        if (!connected)
+            this._button.menu.close();
     }
 
     destroy() {
@@ -244,6 +266,8 @@ class IPhoneIndicator extends SystemIndicator {
         }
         this.quickSettingsItems.forEach(item => item.destroy());
         this._toggle = null;
+        this._button.destroy();
+        this._button = null;
         super.destroy();
     }
 });

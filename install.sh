@@ -31,7 +31,7 @@ systemctl --user restart iphone-notify.service
 
 # GNOME extension
 mkdir -p "$EXT_DIR"
-install -m644 extension/metadata.json extension/extension.js extension/stylesheet.css "$EXT_DIR/"
+install -m644 extension/metadata.json extension/*.js extension/stylesheet.css "$EXT_DIR/"
 if gnome-extensions enable "$UUID" 2>/dev/null; then
     echo "Extension enabled. If the tile doesn't appear, log out and back in."
 else

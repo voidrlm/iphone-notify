@@ -15,3 +15,89 @@
 .iphone-notify-recent-text {
     font-size: 0.9em;
 }
+
+/* Top-bar menu */
+.iphone-notify-menu {
+    min-width: 21em;
+}
+
+.iphone-notify-device {
+    font-weight: bold;
+}
+
+.iphone-notify-battery {
+    font-size: 0.9em;
+}
+
+.iphone-media {
+    spacing: 4px;
+    width: 19em;
+}
+
+.iphone-media-title {
+    font-weight: bold;
+    font-size: 1.05em;
+}
+
+.iphone-media-artist {
+    font-size: 0.95em;
+}
+
+.iphone-media-source {
+    font-size: 0.8em;
+    opacity: 0.65;
+}
+
+.iphone-media-progress-row {
+    spacing: 8px;
+    padding-top: 6px;
+}
+
+.iphone-media-time {
+    font-size: 0.8em;
+    font-feature-settings: "tnum";
+    opacity: 0.75;
+    min-width: 2.6em;
+}
+
+.iphone-media-track {
+    height: 4px;
+    border-radius: 2px;
+    background-color: rgba(128, 128, 128, 0.35);
+}
+
+.iphone-media-fill {
+    height: 4px;
+    border-radius: 2px;
+    background-color: -st-accent-color;
+}
+
+.iphone-media-controls {
+    spacing: 6px;
+    padding: 6px 0 2px 0;
+}
+
+.iphone-media-button {
+    padding: 8px;
+}
+
+.iphone-media-button StIcon {
+    icon-size: 16px;
+}
+
+.iphone-media-button:checked {
+    color: -st-accent-color;
+}
+
+.iphone-media-play {
+    padding: 11px;
+}
+
+.iphone-media-play StIcon {
+    icon-size: 20px;
+}
+
+.iphone-media-volume {
+    spacing: 10px;
+    padding-top: 2px;
+}

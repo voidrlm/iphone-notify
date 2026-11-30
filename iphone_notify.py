@@ -1,14 +1,17 @@
 #!/usr/bin/python3
-"""iphone-notify: mirror iPhone notifications to the Linux desktop.
+"""iphone-notify: mirror iPhone notifications and control its music from Linux.
 
-Uses Apple Notification Center Service (ANCS) over Bluetooth LE, the same
-mechanism smartwatches use. Nothing has to be installed on the iPhone.
+Uses Apple Notification Center Service (ANCS) and Apple Media Service (AMS)
+over Bluetooth LE, the same mechanisms smartwatches use. Nothing has to be
+installed on the iPhone.
 
-  iphone-notify        # run the daemon (what the systemd user service runs)
-  iphone-notify pair   # pair an iPhone (asks the running daemon if there is one)
+  iphone-notify            # run the daemon (what the systemd user service runs)
+  iphone-notify pair       # pair an iPhone (asks the running daemon if there is one)
+  iphone-notify media      # show what is playing on the iPhone
+  iphone-notify next       # play, pause, toggle, next, previous, volume-up, ...
 
 The daemon exposes io.github.arjun.iPhoneNotify on the session bus, which the
-GNOME Shell extension uses for its Quick Settings tile.
+GNOME Shell extension uses for its Quick Settings tile and top-bar menu.
 """
 import argparse
 import collections
@@ -29,6 +32,7 @@ log = logging.getLogger("iphone-notify")
 BLUEZ = "org.bluez"
 ADAPTER_IFACE = "org.bluez.Adapter1"
 DEVICE_IFACE = "org.bluez.Device1"
+BATTERY_IFACE = "org.bluez.Battery1"
 CHAR_IFACE = "org.bluez.GattCharacteristic1"
 AGENT_IFACE = "org.bluez.Agent1"
 ADV_IFACE = "org.bluez.LEAdvertisement1"
@@ -44,11 +48,21 @@ CONTROL_POINT = "69d1d8f3-45e1-49a8-9821-9bbdfdaad9d9"
 DATA_SOURCE = "22eac6e9-24d6-4bb5-be44-b36ace7c7bfb"
 ANCS_CHARS = (NOTIF_SOURCE, CONTROL_POINT, DATA_SOURCE)
 
+AMS_SERVICE = "89d3502b-0f36-433a-8ef4-c502ad55f8dc"
+REMOTE_COMMAND = "9b3c81d8-57b1-4a8a-b8df-0e56f7ca51c2"
+ENTITY_UPDATE = "2f7cabce-808d-411f-9a0c-bb92ba96c102"
+ENTITY_ATTRIBUTE = "c6b2f38c-23ab-46d8-a6ab-a3a870bbd5d7"
+AMS_CHARS = (REMOTE_COMMAND, ENTITY_UPDATE, ENTITY_ATTRIBUTE)
+
 # ANCS protocol constants
 EVT_ADDED, EVT_MODIFIED, EVT_REMOVED = 0, 1, 2
 FLAG_SILENT, FLAG_IMPORTANT, FLAG_PREEXISTING = 0x01, 0x02, 0x04
-CMD_GET_NOTIF_ATTRS, CMD_GET_APP_ATTRS = 0, 1
+FLAG_POSITIVE_ACTION, FLAG_NEGATIVE_ACTION = 0x08, 0x10
+CMD_GET_NOTIF_ATTRS, CMD_GET_APP_ATTRS, CMD_PERFORM_ACTION = 0, 1, 2
 ATTR_APP_ID, ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE = 0, 1, 2, 3
+ATTR_POSITIVE_LABEL, ATTR_NEGATIVE_LABEL = 6, 7
+ATTRS_WITH_MAX_LEN = (ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE)
+ACTION_POSITIVE, ACTION_NEGATIVE = 0, 1
 APP_ATTR_DISPLAY_NAME = 0
 CATEGORY_INCOMING_CALL = 1
 MAX_ATTR_LEN = 512
@@ -57,6 +71,21 @@ RECONNECT_INTERVAL_S = 30
 RESUBSCRIBE_S = 15
 PAIR_TIMEOUT_S = 180
 RECENT_MAX = 20
+
+# AMS protocol constants
+ENT_PLAYER, ENT_QUEUE, ENT_TRACK = 0, 1, 2
+PLAYER_NAME, PLAYER_PLAYBACK_INFO, PLAYER_VOLUME = 0, 1, 2
+QUEUE_INDEX, QUEUE_COUNT, QUEUE_SHUFFLE, QUEUE_REPEAT = 0, 1, 2, 3
+TRACK_ARTIST, TRACK_ALBUM, TRACK_TITLE, TRACK_DURATION = 0, 1, 2, 3
+UPDATE_TRUNCATED = 0x01
+MEDIA_COMMANDS = {
+    "play": 0, "pause": 1, "toggle": 2, "next": 3, "previous": 4,
+    "volume-up": 5, "volume-down": 6, "repeat": 7, "shuffle": 8,
+    "skip-forward": 9, "skip-backward": 10, "like": 11, "dislike": 12, "bookmark": 13,
+}
+VOLUME_STEP = 1 / 16       # what one iPhone volume button press changes
+VOLUME_MAX_STEPS = 20
+MEDIA_EMIT_DELAY_MS = 60   # entity updates arrive in bursts; signal once per burst
 
 STATE_FILE = os.path.join(
     os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
@@ -74,15 +103,25 @@ class Notifier:
         except dbus.DBusException as e:
             log.warning("No desktop notification service (%s); printing only", e)
             self.iface = None
+        self.on_action = None  # callable(desktop_id, action_key)
+        if self.iface:
+            bus.add_signal_receiver(self._action_invoked, "ActionInvoked",
+                                    "org.freedesktop.Notifications")
 
-    def show(self, app_name, summary, body, replaces_id=0, urgency=1):
+    def _action_invoked(self, notif_id, key):
+        if self.on_action:
+            self.on_action(int(notif_id), str(key))
+
+    def show(self, app_name, summary, body, replaces_id=0, urgency=1, actions=()):
+        """actions: (key, label) pairs shown as buttons on the notification."""
         log.info("[%s] %s: %s", app_name, summary, body.replace("\n", " | "))
         if not self.iface:
             return 0
+        flat = [s for pair in actions for s in pair]
         try:
             return int(self.iface.Notify(
                 app_name, dbus.UInt32(replaces_id), "phone-apple-iphone-symbolic",
-                summary, GLib.markup_escape_text(body), dbus.Array([], signature="s"),
+                summary, GLib.markup_escape_text(body), dbus.Array(flat, signature="s"),
                 {"urgency": dbus.Byte(urgency)}, dbus.Int32(-1)))
         except dbus.DBusException as e:
             log.warning("Notify failed: %s", e)
@@ -132,6 +171,34 @@ class DaemonService(dbus.service.Object):
 
     @dbus.service.signal(SVC_NAME, signature="sssx")
     def NotificationReceived(self, app, title, body, timestamp):
+        pass
+
+    # -- media (AMS) and battery --------------------------------------------
+    @dbus.service.method(SVC_NAME, in_signature="", out_signature="a{sv}")
+    def GetMedia(self):
+        return self.app.media()
+
+    @dbus.service.method(SVC_NAME, in_signature="s", out_signature="")
+    def MediaCommand(self, name):
+        if not self.app.media_command(str(name)):
+            raise dbus.exceptions.DBusException(
+                f"Cannot send {name!r}: unknown command or no iPhone connected",
+                name=SVC_NAME + ".Error.Failed")
+
+    @dbus.service.method(SVC_NAME, in_signature="d", out_signature="")
+    def SetVolume(self, volume):
+        self.app.set_volume(float(volume))
+
+    @dbus.service.method(SVC_NAME, in_signature="", out_signature="i")
+    def GetBattery(self):
+        return self.app.battery()
+
+    @dbus.service.signal(SVC_NAME, signature="a{sv}")
+    def MediaChanged(self, media):
+        pass
+
+    @dbus.service.signal(SVC_NAME, signature="i")
+    def BatteryChanged(self, percentage):
         pass
 
 
@@ -213,7 +280,8 @@ class Advertisement(dbus.service.Object):
 # One ANCS session per connected iPhone
 # --------------------------------------------------------------------------
 class AncsSession:
-    NOTIF_ATTRS = (ATTR_APP_ID, ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE)
+    NOTIF_ATTRS = (ATTR_APP_ID, ATTR_TITLE, ATTR_SUBTITLE, ATTR_MESSAGE,
+                   ATTR_POSITIVE_LABEL, ATTR_NEGATIVE_LABEL)
 
     def __init__(self, app, dev_path, chars):
         self.app = app
@@ -264,7 +332,8 @@ class AncsSession:
         except dbus.DBusException:
             return False
 
-    def check_notifying(self):
+    def check_notifying(self, final=True):
+        """final=False: one characteristic just started notifying; the other may follow."""
         if self.closed or self.ready:
             return False
         if self._notifying(self.ns_path) and self._notifying(self.ds_path):
@@ -272,7 +341,7 @@ class AncsSession:
             self.blocked = False
             log.info("Receiving notifications from %s", self.app.device_name(self.dev_path))
             self.app.on_session_ready(self)
-        elif not self.retry_id:
+        elif final and not self.retry_id:
             if not self.blocked:
                 self.blocked = True
                 log.warning("%s is connected but not sharing notifications. On the iPhone: "
@@ -332,10 +401,24 @@ class AncsSession:
         if event == EVT_ADDED and flags & FLAG_PREEXISTING and not self.app.args.show_existing:
             return
         self.events[uid] = (category, flags)
-        req = struct.pack("<BI", CMD_GET_NOTIF_ATTRS, uid) + bytes([ATTR_APP_ID])
-        for attr in self.NOTIF_ATTRS[1:]:
-            req += struct.pack("<BH", attr, MAX_ATTR_LEN)
+        req = struct.pack("<BI", CMD_GET_NOTIF_ATTRS, uid)
+        for attr in self.NOTIF_ATTRS:
+            req += (struct.pack("<BH", attr, MAX_ATTR_LEN) if attr in ATTRS_WITH_MAX_LEN
+                    else bytes([attr]))
         self._enqueue(("notif", uid, req))
+
+    def perform_action(self, desktop_id, key):
+        """Run a notification's action on the phone (clear it, answer a call, ...)."""
+        action = {"positive": ACTION_POSITIVE, "negative": ACTION_NEGATIVE}.get(key)
+        uid = next((u for u, d in self.desktop_ids.items() if d == desktop_id), None)
+        if action is None or uid is None or self.closed:
+            return False
+        log.info("Performing %s action on notification %d", key, uid)
+        self.cp.WriteValue(
+            dbus.Array(struct.pack("<BIB", CMD_PERFORM_ACTION, uid, action), signature="y"),
+            {"type": dbus.String("request")}, reply_handler=lambda: None,
+            error_handler=lambda e: log.debug("Action failed: %s", e.get_dbus_message()))
+        return True
 
     def _on_data_source(self, data):
         if not self.inflight:
@@ -353,24 +436,25 @@ class AncsSession:
 
     # -- Data Source parsing ----------------------------------------------
     @staticmethod
-    def _parse_attrs(buf, pos, count):
+    def _parse_attrs(buf, pos, count, partial=False):
+        """partial: return what has arrived so far instead of None when short."""
         attrs = {}
         for _ in range(count):
             if len(buf) < pos + 3:
-                return None
+                return attrs if partial else None
             attr_id, length = struct.unpack_from("<BH", buf, pos)
             pos += 3
             if len(buf) < pos + length:
-                return None
+                return attrs if partial else None
             attrs[attr_id] = bytes(buf[pos:pos + length]).decode("utf-8", "replace")
             pos += length
         return attrs
 
-    def _parse_notif(self):
+    def _parse_notif(self, partial=False):
         if len(self.buf) < 5:
             return None
         uid = struct.unpack_from("<I", self.buf, 1)[0]
-        attrs = self._parse_attrs(self.buf, 5, len(self.NOTIF_ATTRS))
+        attrs = self._parse_attrs(self.buf, 5, len(self.NOTIF_ATTRS), partial)
         return None if attrs is None else (uid, attrs)
 
     def _parse_app(self):
@@ -404,7 +488,13 @@ class AncsSession:
     def _timed_out(self):
         log.debug("Request timed out: %s", self.inflight[:2] if self.inflight else None)
         self.timeout_id = None
+        # Show what did arrive rather than dropping the notification.
+        parsed = None
+        if self.inflight and self.inflight[0] == "notif":
+            parsed = self._parse_notif(partial=True)
         self._finish()
+        if parsed and ATTR_APP_ID in parsed[1]:
+            self._got_notif_attrs(*parsed)
         return False
 
     def _cancel_timeout(self):
@@ -446,13 +536,223 @@ class AncsSession:
                                     attrs.get(ATTR_MESSAGE, "").strip()) if s)
         summary = f"{app_name}: {title}" if title and title != app_name else app_name
         urgency = 2 if category == CATEGORY_INCOMING_CALL or flags & FLAG_IMPORTANT else 1
+        actions = []
+        if flags & FLAG_POSITIVE_ACTION:
+            actions.append(("positive", attrs.get(ATTR_POSITIVE_LABEL, "").strip() or "Open"))
+        if flags & FLAG_NEGATIVE_ACTION:
+            actions.append(("negative", attrs.get(ATTR_NEGATIVE_LABEL, "").strip() or "Clear"))
         self.desktop_ids[uid] = self.app.notifier.show(
-            app_name, summary, body, self.desktop_ids.get(uid, 0), urgency)
+            app_name, summary, body, self.desktop_ids.get(uid, 0), urgency, actions)
         self.app.on_notification(app_name, title, body)
         if len(self.desktop_ids) > 500:  # bound memory for notifications never removed
             for old in list(self.desktop_ids)[:100]:
                 del self.desktop_ids[old]
                 self.events.pop(old, None)
+
+
+# --------------------------------------------------------------------------
+# One AMS (Apple Media Service) session per connected iPhone
+# --------------------------------------------------------------------------
+class AmsSession:
+    """Tracks what the iPhone is playing and sends it playback commands."""
+    SUBSCRIPTIONS = (
+        (ENT_PLAYER, (PLAYER_NAME, PLAYER_PLAYBACK_INFO, PLAYER_VOLUME)),
+        (ENT_QUEUE, (QUEUE_INDEX, QUEUE_COUNT, QUEUE_SHUFFLE, QUEUE_REPEAT)),
+        (ENT_TRACK, (TRACK_ARTIST, TRACK_ALBUM, TRACK_TITLE, TRACK_DURATION)),
+    )
+
+    def __init__(self, app, dev_path, chars):
+        self.app = app
+        self.dev_path = dev_path
+        self.rc_path = chars[REMOTE_COMMAND]
+        self.eu_path = chars[ENTITY_UPDATE]
+        get = lambda uuid: dbus.Interface(app.bus.get_object(BLUEZ, chars[uuid]), CHAR_IFACE)
+        self.rc = get(REMOTE_COMMAND)
+        self.eu = get(ENTITY_UPDATE)
+        self.ea = get(ENTITY_ATTRIBUTE)
+        self.values = {}          # (entity, attribute) -> str
+        self.info_time = 0.0      # when the playback info (elapsed time) arrived
+        self.commands = set()     # command ids the current player accepts
+        self.full_queue = collections.deque()  # truncated values to fetch in full
+        self.fetching = False
+        self.ready = False
+        self.closed = False
+        self.attempts = 0
+        self.retry_id = None
+        self.emit_id = None
+        self.volume_target = None
+        self.volume_steps = 0
+        self.volume_timeout_id = None
+
+    # -- setup ------------------------------------------------------------
+    def start(self):
+        self.retry_id = None
+        if self.closed or self.ready:
+            return False
+        self.attempts += 1
+        log.debug("AMS found on %s, subscribing", self.dev_path)
+        self.rc.StartNotify(reply_handler=lambda: None, error_handler=lambda e: None)
+        self.eu.StartNotify(reply_handler=lambda: self._subscribe(0), error_handler=self._error)
+        return False
+
+    def _subscribe(self, index):
+        """Ask for updates on each entity in turn (one write per entity)."""
+        if self.closed:
+            return
+        if index >= len(self.SUBSCRIPTIONS):
+            if not self.ready:
+                self.ready = True
+                log.info("Media control ready on %s", self.app.device_name(self.dev_path))
+                self.app.on_media_changed()
+            return
+        entity, attrs = self.SUBSCRIPTIONS[index]
+        self.eu.WriteValue(
+            dbus.Array(bytes((entity,) + attrs), signature="y"), {"type": dbus.String("request")},
+            reply_handler=lambda: self._subscribe(index + 1), error_handler=self._error)
+
+    def _error(self, e):
+        # Fails until the iPhone has been allowed to share with this computer,
+        # and transiently right after a reconnect; keep trying for a while.
+        log.debug("AMS subscribe failed on %s: %s", self.dev_path, e.get_dbus_message())
+        if not self.closed and not self.retry_id and self.attempts < 20:
+            delay = 2 if e.get_dbus_name() == "org.bluez.Error.InProgress" else RESUBSCRIBE_S
+            self.retry_id = GLib.timeout_add_seconds(delay, self.start)
+
+    def close(self):
+        self.closed = True
+        self.ready = False
+        for attr in ("retry_id", "emit_id", "volume_timeout_id"):
+            if getattr(self, attr):
+                GLib.source_remove(getattr(self, attr))
+                setattr(self, attr, None)
+
+    # -- incoming characteristic values -----------------------------------
+    def on_value(self, char_path, value):
+        data = bytes(value)
+        if char_path == self.rc_path:
+            self.commands = set(data)
+            log.debug("AMS commands: %s", sorted(self.commands))
+            self._changed()
+        elif char_path == self.eu_path and len(data) >= 3:
+            entity, attr, flags = data[0], data[1], data[2]
+            self._store(entity, attr, data[3:].decode("utf-8", "replace"))
+            if flags & UPDATE_TRUNCATED:
+                self.full_queue.append((entity, attr))
+                self._fetch_full()
+
+    def _store(self, entity, attr, text):
+        log.debug("AMS entity=%d attr=%d value=%r", entity, attr, text)
+        self.values[(entity, attr)] = text
+        if (entity, attr) == (ENT_PLAYER, PLAYER_PLAYBACK_INFO):
+            self.info_time = time.time()
+        elif (entity, attr) == (ENT_PLAYER, PLAYER_VOLUME):
+            self._volume_step()
+        self._changed()
+
+    def _fetch_full(self):
+        """Read a value that didn't fit in one update (long titles) in full."""
+        if self.fetching or self.closed or not self.full_queue:
+            return
+        self.fetching = True
+        entity, attr = self.full_queue.popleft()
+
+        def done(value=None):
+            self.fetching = False
+            if value is not None and not self.closed:
+                self._store(entity, attr, bytes(value).decode("utf-8", "replace"))
+            self._fetch_full()
+
+        self.ea.WriteValue(
+            dbus.Array(bytes((entity, attr)), signature="y"), {"type": dbus.String("request")},
+            reply_handler=lambda: self.ea.ReadValue(
+                {}, reply_handler=done, error_handler=lambda e: done()),
+            error_handler=lambda e: done())
+
+    def _changed(self):
+        if not self.emit_id and not self.closed:
+            self.emit_id = GLib.timeout_add(MEDIA_EMIT_DELAY_MS, self._emit)
+
+    def _emit(self):
+        self.emit_id = None
+        self.app.on_media_changed()
+        return False
+
+    # -- commands ----------------------------------------------------------
+    def command(self, name):
+        cmd = MEDIA_COMMANDS.get(name)
+        if cmd is None or self.closed or not self.ready:
+            return False
+        log.debug("AMS command %s", name)
+        self.rc.WriteValue(
+            dbus.Array(bytes((cmd,)), signature="y"), {"type": dbus.String("request")},
+            reply_handler=lambda: None,
+            error_handler=lambda e: log.debug("AMS command %s failed: %s", name, e.get_dbus_message()))
+        return True
+
+    def set_volume(self, target):
+        """AMS only has volume up/down, so step until the phone reports the target."""
+        self.volume_target = min(1.0, max(0.0, target))
+        self.volume_steps = 0
+        self._volume_step()
+
+    def _volume_step(self):
+        if self.volume_timeout_id:
+            GLib.source_remove(self.volume_timeout_id)
+            self.volume_timeout_id = None
+        current = self._float(ENT_PLAYER, PLAYER_VOLUME, -1.0)
+        if self.volume_target is None or current < 0:
+            self.volume_target = None
+            return
+        diff = self.volume_target - current
+        if abs(diff) <= VOLUME_STEP * 0.55 or self.volume_steps >= VOLUME_MAX_STEPS:
+            self.volume_target = None
+            return
+        self.volume_steps += 1
+        self.command("volume-up" if diff > 0 else "volume-down")
+        # The next step is taken when the new volume comes back; give up if it never does.
+        self.volume_timeout_id = GLib.timeout_add(1500, self._volume_gave_up)
+
+    def _volume_gave_up(self):
+        self.volume_timeout_id = None
+        self.volume_target = None
+        return False
+
+    # -- state reported to the extension ------------------------------------
+    def _float(self, entity, attr, default=0.0):
+        try:
+            return float(self.values.get((entity, attr), ""))
+        except ValueError:
+            return default
+
+    def _int(self, entity, attr, default=0):
+        return int(self._float(entity, attr, default))
+
+    def media(self):
+        v = self.values
+        info = (v.get((ENT_PLAYER, PLAYER_PLAYBACK_INFO), "").split(",") + ["", "", ""])[:3]
+        try:
+            state, rate, elapsed = int(info[0] or 0), float(info[1] or 0), float(info[2] or 0)
+        except ValueError:
+            state, rate, elapsed = 0, 0.0, 0.0
+        return {
+            "available": dbus.Boolean(self.ready),
+            "player": dbus.String(v.get((ENT_PLAYER, PLAYER_NAME), "")),
+            "state": dbus.Int32(state),   # 0 paused, 1 playing, 2 rewinding, 3 fast-forwarding
+            "rate": dbus.Double(rate),
+            "elapsed": dbus.Double(elapsed),
+            "updated": dbus.Double(self.info_time),   # unix time `elapsed` was measured at
+            "volume": dbus.Double(self._float(ENT_PLAYER, PLAYER_VOLUME, -1.0)),
+            "title": dbus.String(v.get((ENT_TRACK, TRACK_TITLE), "")),
+            "artist": dbus.String(v.get((ENT_TRACK, TRACK_ARTIST), "")),
+            "album": dbus.String(v.get((ENT_TRACK, TRACK_ALBUM), "")),
+            "duration": dbus.Double(self._float(ENT_TRACK, TRACK_DURATION)),
+            "queue-index": dbus.Int32(self._int(ENT_QUEUE, QUEUE_INDEX, -1)),
+            "queue-count": dbus.Int32(self._int(ENT_QUEUE, QUEUE_COUNT)),
+            "shuffle": dbus.Int32(self._int(ENT_QUEUE, QUEUE_SHUFFLE)),   # 0 off, 1 one, 2 all
+            "repeat": dbus.Int32(self._int(ENT_QUEUE, QUEUE_REPEAT)),     # 0 off, 1 one, 2 all
+            "commands": dbus.Array(sorted(
+                n for n, c in MEDIA_COMMANDS.items() if c in self.commands), signature="s"),
+        }
 
 
 # --------------------------------------------------------------------------
@@ -464,6 +764,7 @@ class App:
         self.bus = dbus.SystemBus()
         session_bus = dbus.SessionBus()
         self.notifier = Notifier(session_bus)
+        self.notifier.on_action = self._on_notification_action
         self.service = DaemonService(session_bus, self) if service_bus_name else None
         self.om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
         self.adapter_path = self._find_adapter()
@@ -475,6 +776,7 @@ class App:
         self.chars = collections.defaultdict(dict)  # dev_path -> {uuid: char_path}
         self.char_owner = {}                        # char_path -> dev_path
         self.sessions = {}                          # dev_path -> AncsSession
+        self.media_sessions = {}                    # dev_path -> AmsSession
         self.app_names = {}
         self.recent = collections.deque(maxlen=RECENT_MAX)
         self.known = self._load_known()
@@ -500,6 +802,7 @@ class App:
     def emit_state(self):
         if self.service:
             self.service.StateChanged(*self.state())
+            self.emit_battery()
 
     def on_session_ready(self, session):
         self.remember(session.dev_path)
@@ -508,6 +811,58 @@ class App:
                                "iPhone notifications will now show up here.")
             self.stop_pairing()
         self.emit_state()
+
+    def _on_notification_action(self, desktop_id, key):
+        for session in self.sessions.values():
+            if session.perform_action(desktop_id, key):
+                return
+
+    # -- media and battery --------------------------------------------------
+    def _media_session(self):
+        ready = [s for s in self.media_sessions.values() if s.ready]
+        return ready[0] if ready else None
+
+    def media(self):
+        session = self._media_session()
+        if session:
+            return dbus.Dictionary(session.media(), signature="sv")
+        return dbus.Dictionary({"available": dbus.Boolean(False)}, signature="sv")
+
+    def on_media_changed(self):
+        if self.service:
+            self.service.MediaChanged(self.media())
+
+    def media_command(self, name):
+        session = self._media_session()
+        return bool(session and session.command(name))
+
+    def set_volume(self, volume):
+        session = self._media_session()
+        if session:
+            session.set_volume(volume)
+
+    def _phone_path(self):
+        """The iPhone we are talking to, if any."""
+        for sessions in (self.sessions, self.media_sessions):
+            for session in sessions.values():
+                if session.ready:
+                    return session.dev_path
+        return None
+
+    def battery(self):
+        """Battery percentage of the connected iPhone, or -1 when unknown."""
+        path = self._phone_path()
+        if not path:
+            return -1
+        try:
+            props = dbus.Interface(self.bus.get_object(BLUEZ, path), PROPS_IFACE)
+            return int(props.Get(BATTERY_IFACE, "Percentage"))
+        except dbus.DBusException:
+            return -1
+
+    def emit_battery(self):
+        if self.service:
+            self.service.BatteryChanged(dbus.Int32(self.battery()))
 
     def on_notification(self, app_name, title, body):
         ts = int(time.time())
@@ -606,7 +961,7 @@ class App:
     # -- characteristic tracking -----------------------------------------
     def _add_char(self, path, props):
         uuid = str(props.get("UUID", "")).lower()
-        if uuid not in ANCS_CHARS or not path.startswith(self.adapter_path + "/"):
+        if uuid not in ANCS_CHARS + AMS_CHARS or not path.startswith(self.adapter_path + "/"):
             return
         dev_path = path.rsplit("/", 2)[0]
         self.chars[dev_path][uuid] = path
@@ -614,16 +969,28 @@ class App:
         self._try_start(dev_path)
 
     def _try_start(self, dev_path):
-        if dev_path in self.sessions or len(self.chars.get(dev_path, {})) < 3:
+        chars = self.chars.get(dev_path, {})
+        want_ancs = dev_path not in self.sessions and all(u in chars for u in ANCS_CHARS)
+        want_ams = dev_path not in self.media_sessions and all(u in chars for u in AMS_CHARS)
+        if not (want_ancs or want_ams):
             return
         props = self._dev_props(dev_path)
         if not (props.get("Connected") and props.get("ServicesResolved")):
             return
-        session = AncsSession(self, dev_path, self.chars[dev_path])
-        self.sessions[dev_path] = session
-        session.start()
+        if want_ancs:
+            session = AncsSession(self, dev_path, chars)
+            self.sessions[dev_path] = session
+            session.start()
+        if want_ams:
+            media = AmsSession(self, dev_path, chars)
+            self.media_sessions[dev_path] = media
+            media.start()
 
     def drop_session(self, dev_path):
+        media = self.media_sessions.pop(dev_path, None)
+        if media:
+            media.close()
+            self.on_media_changed()
         session = self.sessions.pop(dev_path, None)
         if session:
             session.close()
@@ -648,13 +1015,17 @@ class App:
         if iface == ADAPTER_IFACE and path == self.adapter_path and "Powered" in changed:
             self._set_powered(bool(changed["Powered"]))
         elif iface == CHAR_IFACE and "Value" in changed:
-            session = self.sessions.get(self.char_owner.get(path))
-            if session:
-                session.on_value(path, changed["Value"])
+            dev_path = self.char_owner.get(path)
+            for session in (self.sessions.get(dev_path), self.media_sessions.get(dev_path)):
+                if session:
+                    session.on_value(path, changed["Value"])
+        elif iface == BATTERY_IFACE and "Percentage" in changed:
+            if path == self._phone_path():
+                self.emit_battery()
         elif iface == CHAR_IFACE and changed.get("Notifying"):
             session = self.sessions.get(self.char_owner.get(path))
-            if session:
-                session.check_notifying()
+            if session and path in (session.ns_path, session.ds_path):
+                session.check_notifying(final=False)
         elif iface == DEVICE_IFACE:
             if changed.get("Connected") is not None and not changed["Connected"]:
                 self.drop_session(path)
@@ -786,10 +1157,40 @@ The pairing code also appears as a desktop notification.""")
     return True
 
 
+def ask_running_daemon_for_media(command):
+    """`iphone-notify media` and the playback commands talk to the running service."""
+    try:
+        daemon = dbus.Interface(
+            dbus.SessionBus().get_object(SVC_NAME, SVC_PATH, introspect=False), SVC_NAME)
+        if command != "media":
+            daemon.MediaCommand(command)
+            return
+        media = daemon.GetMedia()
+        battery = int(daemon.GetBattery())
+    except dbus.DBusException as e:
+        if e.get_dbus_name() == SVC_NAME + ".Error.Failed":
+            sys.exit(e.get_dbus_message())
+        sys.exit("iphone-notify isn't running (systemctl --user start iphone-notify).")
+    if not media.get("available"):
+        sys.exit("No iPhone connected for media control.")
+    state = {0: "Paused", 1: "Playing", 2: "Rewinding", 3: "Fast-forwarding"}.get(
+        int(media["state"]), "Unknown")
+    track = " - ".join(str(media[k]) for k in ("title", "artist", "album") if media[k])
+    print(f"{state}: {track or 'nothing'}" + (f"  [{media['player']}]" if media["player"] else ""))
+    if media["volume"] >= 0:
+        print(f"Volume: {round(media['volume'] * 100)}%")
+    if battery >= 0:
+        print(f"iPhone battery: {battery}%")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Mirror iPhone notifications to the desktop (ANCS over BLE).")
-    parser.add_argument("command", nargs="?", default="run", choices=["run", "pair"],
-                        help="'pair' to pair an iPhone, 'run' (default) to mirror notifications")
+    parser = argparse.ArgumentParser(
+        description="Mirror iPhone notifications to the desktop and control its music "
+                    "(ANCS and AMS over BLE).")
+    parser.add_argument("command", nargs="?", default="run",
+                        choices=["run", "pair", "media", *MEDIA_COMMANDS], metavar="command",
+                        help="'run' (default) the daemon, 'pair' an iPhone, 'media' to show what "
+                             "is playing, or a playback command: " + ", ".join(MEDIA_COMMANDS))
     parser.add_argument("--name", help="name shown on the iPhone (max 8 chars; default: adapter alias)")
     parser.add_argument("--adapter", help="Bluetooth adapter, e.g. hci0")
     parser.add_argument("--show-existing", action="store_true",
@@ -801,6 +1202,9 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 
+    if args.command == "media" or args.command in MEDIA_COMMANDS:
+        ask_running_daemon_for_media(args.command)
+        return
     if args.command == "pair" and ask_running_daemon_to_pair():
         return
     try:
