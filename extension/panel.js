@@ -14,6 +14,10 @@ import {Slider} from 'resource:///org/gnome/shell/ui/slider.js';
 const TYPE_SUFFIX = Date.now();
 
 const RECENT_SHOWN = 5;
+const PANEL_RECENT_SHOWN = 3;
+const MORE_SHOWN = 15;
+const BATTERY_LOW = 20;
+const MIRROR_APP_ID = 'io.github.voidrlm.PhoneMirror.desktop';
 const STATE_PLAYING = 1;
 // After the user moves the volume slider, ignore the phone's reports for a
 // moment: they trail behind while it steps towards the chosen level.
@@ -38,27 +42,39 @@ function fmtDuration(seconds) {
     return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
 }
 
-/** Fills a menu section with the most recent notifications. */
-export function fillRecent(section, items) {
+function notificationItem(app, title, body, ts) {
+    const item = new PopupMenu.PopupBaseMenuItem({reactive: false});
+    const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true,
+        style_class: 'iphone-notify-recent'});
+    const head = new St.Label({text: `${app} · ${fmtTime(ts)}`,
+        style_class: 'iphone-notify-recent-app'});
+    const text = new St.Label({text: [title, body].filter(Boolean).join(' — ') || app,
+        style_class: 'iphone-notify-recent-text'});
+    text.clutterText.ellipsize = Pango.EllipsizeMode.END;
+    box.add_child(head);
+    box.add_child(text);
+    item.add_child(box);
+    return item;
+}
+
+/**
+ * Fills a menu section with the most recent notifications. With moreItem (a
+ * PopupSubMenuMenuItem), older ones go into it.
+ */
+export function fillRecent(section, items, moreItem = null, shown = RECENT_SHOWN) {
     section.removeAll();
-    if (!items.length) {
+    if (!items.length)
         section.addMenuItem(new PopupMenu.PopupMenuItem('No notifications yet', {reactive: false}));
+    for (const [app, title, body, ts] of items.slice(0, shown))
+        section.addMenuItem(notificationItem(app, title, body, ts));
+    if (!moreItem)
         return;
-    }
-    for (const [app, title, body, ts] of items.slice(0, RECENT_SHOWN)) {
-        const item = new PopupMenu.PopupBaseMenuItem({reactive: false});
-        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, x_expand: true,
-            style_class: 'iphone-notify-recent'});
-        const head = new St.Label({text: `${app} · ${fmtTime(ts)}`,
-            style_class: 'iphone-notify-recent-app'});
-        const text = new St.Label({text: [title, body].filter(Boolean).join(' — ') || app,
-            style_class: 'iphone-notify-recent-text'});
-        text.clutterText.ellipsize = Pango.EllipsizeMode.END;
-        box.add_child(head);
-        box.add_child(text);
-        item.add_child(box);
-        section.addMenuItem(item);
-    }
+    const older = items.slice(shown, shown + MORE_SHOWN);
+    moreItem.menu.removeAll();
+    for (const [app, title, body, ts] of older)
+        moreItem.menu.addMenuItem(notificationItem(app, title, body, ts));
+    moreItem.label.text = `${older.length} more`;
+    moreItem.visible = older.length > 0;
 }
 
 /** The now-playing card: track, progress, transport buttons and volume. */
@@ -271,7 +287,13 @@ export const IPhoneButton = GObject.registerClass({
         super._init(0.5, 'iPhone');
         this._tickId = 0;
 
-        this.add_child(new St.Icon({gicon: PHONE_ICON, style_class: 'system-status-icon'}));
+        this._actions = actions;
+        const panelBox = new St.BoxLayout({style_class: 'panel-status-indicators-box'});
+        panelBox.add_child(new St.Icon({gicon: PHONE_ICON, style_class: 'system-status-icon'}));
+        this._panelBattery = new St.Label({y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'iphone-notify-panel-battery'});
+        panelBox.add_child(this._panelBattery);
+        this.add_child(panelBox);
         this.menu.box.add_style_class_name('iphone-notify-menu');
 
         // Header: phone name and battery
@@ -297,9 +319,48 @@ export const IPhoneButton = GObject.registerClass({
         this._unavailable.label.add_style_class_name('iphone-notify-hint');
         this.menu.addMenuItem(this._unavailable);
 
+        // Opens the Phone Mirror app (AirPlay screen mirroring), when installed.
+        this._mirrorApp = Gio.DesktopAppInfo.new(MIRROR_APP_ID);
+        if (this._mirrorApp) {
+            this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+            this.menu.addAction('Mirror iPhone screen', () => {
+                try {
+                    this._mirrorApp.launch([], global.create_app_launch_context(0, -1));
+                } catch (e) {
+                    logError(e, 'iphone-notify: Phone Mirror');
+                }
+            }, 'video-display-symbolic');
+        }
+
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('Recent notifications'));
         this._recent = new PopupMenu.PopupMenuSection();
         this.menu.addMenuItem(this._recent);
+        this._more = new PopupMenu.PopupSubMenuMenuItem('More');
+        this.menu.addMenuItem(this._more);
+
+        // Settings, folded into one row (submenus can't nest, so muted apps live here too)
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._settingsItem = new PopupMenu.PopupSubMenuMenuItem('Settings', true);
+        this._settingsItem.icon.icon_name = 'emblem-system-symbolic';
+        this.menu.addMenuItem(this._settingsItem);
+        const settingsMenu = this._settingsItem.menu;
+        this._switches = {};
+        const addSwitch = (key, label) => {
+            const item = new PopupMenu.PopupSwitchMenuItem(label, false);
+            item.connect('toggled', (_item, state) => {
+                if (!this._syncingSettings)
+                    this._actions.setSetting(key, state);
+            });
+            settingsMenu.addMenuItem(item);
+            this._switches[key] = item;
+        };
+        addSwitch('battery_alerts', 'Low battery alerts');
+        addSwitch('ringtone', 'Ring for calls');
+        addSwitch('lock_when_away', 'Lock screen when iPhone leaves');
+        this._mutedHeader = new PopupMenu.PopupSeparatorMenuItem('Muted apps');
+        settingsMenu.addMenuItem(this._mutedHeader);
+        this._mutedSection = new PopupMenu.PopupMenuSection();
+        settingsMenu.addMenuItem(this._mutedSection);
 
         this.menu.connect('open-state-changed', (_menu, open) => this._setTicking(open));
         this.connect('destroy', () => this._setTicking(false));
@@ -308,6 +369,40 @@ export const IPhoneButton = GObject.registerClass({
         this.setBattery(-1);
         this.setMedia({});
         this.setRecent([]);
+        this.setApps([]);
+        this.setSettings({});
+    }
+
+    setSettings(settings) {
+        this._settings = settings;
+        // Showing the stored state must not send it back to the service.
+        this._syncingSettings = true;
+        try {
+            for (const [key, item] of Object.entries(this._switches)) {
+                item.setToggleState(Boolean(settings[key]));
+                item.visible = key in settings;
+            }
+        } finally {
+            this._syncingSettings = false;
+        }
+    }
+
+    /** apps: [[name, muted], ...], newest first. */
+    setApps(apps) {
+        const menu = this._mutedSection;
+        menu.removeAll();
+        const mutedCount = apps.filter(([, muted]) => muted).length;
+        this._mutedHeader.label.text = mutedCount ? `Muted apps (${mutedCount})` : 'Muted apps';
+        if (!apps.length) {
+            menu.addMenuItem(new PopupMenu.PopupMenuItem(
+                'Apps appear here after they send a notification', {reactive: false}));
+            return;
+        }
+        for (const [name, muted] of apps) {
+            const item = new PopupMenu.PopupSwitchMenuItem(name, muted);
+            item.connect('toggled', (_item, state) => this._actions.setAppMuted(name, state));
+            menu.addMenuItem(item);
+        }
     }
 
     setDevice(name) {
@@ -318,9 +413,18 @@ export const IPhoneButton = GObject.registerClass({
         const known = percentage >= 0;
         this._battery.visible = known;
         this._batteryIcon.visible = known;
+        this._panelBattery.visible = known;
         if (!known)
             return;
         this._battery.text = `${percentage}%`;
+        this._panelBattery.text = `${percentage}%`;
+        const low = percentage <= BATTERY_LOW;
+        for (const label of [this._panelBattery, this._battery]) {
+            if (low)
+                label.add_style_class_name('iphone-notify-battery-low');
+            else
+                label.remove_style_class_name('iphone-notify-battery-low');
+        }
         const level = Math.min(100, Math.floor(percentage / 10) * 10);
         this._batteryIcon.gicon = new Gio.ThemedIcon({
             names: [`battery-level-${level}-symbolic`, 'battery-symbolic'],
@@ -336,7 +440,7 @@ export const IPhoneButton = GObject.registerClass({
     }
 
     setRecent(items) {
-        fillRecent(this._recent, items);
+        fillRecent(this._recent, items, this._more, PANEL_RECENT_SHOWN);
     }
 
     // Advance the progress bar once a second, only while it can be seen.

@@ -1,4 +1,5 @@
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -33,6 +34,10 @@ const DaemonProxy = Gio.DBusProxy.makeProxyWrapper(`
     <method name="MediaCommand"><arg type="s" direction="in"/></method>
     <method name="SetVolume"><arg type="d" direction="in"/></method>
     <method name="GetBattery"><arg type="i" direction="out"/></method>
+    <method name="GetSettings"><arg type="a{sv}" direction="out"/></method>
+    <method name="SetSetting"><arg type="s" direction="in"/><arg type="v" direction="in"/></method>
+    <method name="SetAppMuted"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
+    <method name="GetApps"><arg type="a(sb)" direction="out"/></method>
     <signal name="StateChanged"><arg type="s"/><arg type="s"/><arg type="b"/></signal>
     <signal name="PairingCode"><arg type="u"/></signal>
     <signal name="NotificationReceived">
@@ -40,6 +45,7 @@ const DaemonProxy = Gio.DBusProxy.makeProxyWrapper(`
     </signal>
     <signal name="MediaChanged"><arg type="a{sv}"/></signal>
     <signal name="BatteryChanged"><arg type="i"/></signal>
+    <signal name="SettingsChanged"><arg type="a{sv}"/></signal>
   </interface>
 </node>`);
 
@@ -162,6 +168,9 @@ const IPhoneIndicator = GObject.registerClass({
         this._button = new IPhoneButton({
             command: name => this.callDaemon('MediaCommand', name),
             setVolume: volume => this.callDaemon('SetVolume', volume),
+            setSetting: (key, value) =>
+                this.callDaemon('SetSetting', key, new GLib.Variant('b', value)),
+            setAppMuted: (app, muted) => this.callDaemon('SetAppMuted', app, muted),
         });
         this._button.visible = false;
         const quickSettings = Main.panel.statusArea.quickSettings?.container;
@@ -192,6 +201,10 @@ const IPhoneIndicator = GObject.registerClass({
             proxy.connectSignal('PairingCode', (_p, _s, [code]) =>
                 this._toggle.setPairingCode(code)),
             proxy.connectSignal('NotificationReceived', () => this._refreshRecent()),
+            proxy.connectSignal('SettingsChanged', (_p, _s, [settings]) => {
+                this._button?.setSettings(unpackDict(settings));
+                this._refreshApps();
+            }),
             proxy.connectSignal('MediaChanged', (_p, _s, [media]) =>
                 this._button?.setMedia(unpackDict(media))),
             proxy.connectSignal('BatteryChanged', (_p, _s, [percentage]) =>
@@ -208,6 +221,8 @@ const IPhoneIndicator = GObject.registerClass({
             this._button?.setRecent([]);
             this._button?.setMedia({});
             this._button?.setBattery(-1);
+            this._button?.setSettings({});
+            this._button?.setApps([]);
             return;
         }
         try {
@@ -218,6 +233,29 @@ const IPhoneIndicator = GObject.registerClass({
             logError(e, 'iphone-notify: GetState');
         }
         await this._refreshMedia();
+        await this._refreshSettings();
+    }
+
+    async _refreshSettings() {
+        try {
+            const [settings] = await this._proxy.GetSettingsAsync();
+            this._button?.setSettings(unpackDict(settings));
+        } catch (e) {
+            if (!e.matches?.(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD))
+                logError(e, 'iphone-notify: GetSettings');
+            this._button?.setSettings({});
+        }
+        await this._refreshApps();
+    }
+
+    async _refreshApps() {
+        try {
+            const [apps] = await this._proxy.GetAppsAsync();
+            this._button?.setApps(apps);
+        } catch (e) {
+            if (!e.matches?.(Gio.DBusError, Gio.DBusError.UNKNOWN_METHOD))
+                logError(e, 'iphone-notify: GetApps');
+        }
     }
 
     async _refreshRecent() {
@@ -225,6 +263,7 @@ const IPhoneIndicator = GObject.registerClass({
             const [items] = await this._proxy.GetRecentAsync();
             this._toggle?.setRecent(items);
             this._button?.setRecent(items);
+            this._refreshApps();
         } catch (e) {
             logError(e, 'iphone-notify: GetRecent');
         }

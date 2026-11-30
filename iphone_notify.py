@@ -9,23 +9,26 @@ installed on the iPhone.
   iphone-notify pair       # pair an iPhone (asks the running daemon if there is one)
   iphone-notify media      # show what is playing on the iPhone
   iphone-notify next       # play, pause, toggle, next, previous, volume-up, ...
+  iphone-notify history [TEXT]   # past notifications, optionally only matching TEXT
 
 The daemon exposes io.github.arjun.iPhoneNotify on the session bus, which the
 GNOME Shell extension uses for its Quick Settings tile and top-bar menu.
 """
 import argparse
 import collections
+import json
 import logging
 import os
 import signal
 import struct
+import subprocess
 import sys
 import time
 
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 log = logging.getLogger("iphone-notify")
 
@@ -70,7 +73,14 @@ REQUEST_TIMEOUT_S = 5
 RECONNECT_INTERVAL_S = 30
 RESUBSCRIBE_S = 15
 PAIR_TIMEOUT_S = 180
-RECENT_MAX = 20
+RECENT_MAX = 20           # notifications the extension's menu gets
+HISTORY_MAX = 200         # notifications kept on disk
+HISTORY_SAVE_DELAY_S = 2
+BATTERY_ALERTS = (20, 10)  # percent; each alerts once until the phone charges past it again
+BATTERY_REARM = 5
+AWAY_CHECK_S = 10         # how often to try reaching the phone after it drops
+AWAY_ATTEMPTS = 6         # failed tries (~1 min) before the phone counts as gone
+RING_MAX_S = 60
 
 # AMS protocol constants
 ENT_PLAYER, ENT_QUEUE, ENT_TRACK = 0, 1, 2
@@ -87,9 +97,59 @@ VOLUME_STEP = 1 / 16       # what one iPhone volume button press changes
 VOLUME_MAX_STEPS = 20
 MEDIA_EMIT_DELAY_MS = 60   # entity updates arrive in bursts; signal once per burst
 
-STATE_FILE = os.path.join(
-    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
-    "iphone-notify", "devices")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "iphone-notify")
+STATE_FILE = os.path.join(STATE_DIR, "devices")
+HISTORY_FILE = os.path.join(STATE_DIR, "history.json")
+SETTINGS_FILE = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    "iphone-notify", "settings.json")
+
+DEFAULT_SETTINGS = {
+    "battery_alerts": True,
+    "lock_when_away": False,
+    "ringtone": True,
+    "muted_apps": [],   # app names as shown in notifications
+    "links": {},        # iPhone app id or name -> URL opened when its notification is clicked
+}
+BOOL_SETTINGS = ("battery_alerts", "lock_when_away", "ringtone")
+
+# Clicking a notification from one of these iPhone apps opens its web version.
+WEB_LINKS = {
+    "net.whatsapp.WhatsApp": "https://web.whatsapp.com/",
+    "net.whatsapp.WhatsAppSMB": "https://web.whatsapp.com/",
+    "com.google.Gmail": "https://mail.google.com/",
+    "com.tinyspeck.chatlyio": "https://app.slack.com/client",
+    "com.microsoft.skype.teams": "https://teams.microsoft.com/",
+    "ph.telegra.Telegraph": "https://web.telegram.org/",
+    "com.facebook.Messenger": "https://www.messenger.com/",
+    "com.burbn.instagram": "https://www.instagram.com/direct/inbox/",
+    "com.hammerandchisel.discord": "https://discord.com/app",
+    "com.microsoft.Office.Outlook": "https://outlook.office.com/mail/",
+    "com.linkedin.LinkedIn": "https://www.linkedin.com/messaging/",
+    "com.atebits.Tweetie2": "https://x.com/notifications",
+    "com.google.calendar": "https://calendar.google.com/",
+    "com.google.ios.youtube": "https://www.youtube.com/",
+    "com.reddit.Reddit": "https://www.reddit.com/notifications",
+    "com.github.stormbreaker.prod": "https://github.com/notifications",
+}
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    """Write atomically so a crash can't leave a half-written file."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
 
 
 # --------------------------------------------------------------------------
@@ -112,17 +172,22 @@ class Notifier:
         if self.on_action:
             self.on_action(int(notif_id), str(key))
 
-    def show(self, app_name, summary, body, replaces_id=0, urgency=1, actions=()):
-        """actions: (key, label) pairs shown as buttons on the notification."""
+    def show(self, app_name, summary, body, replaces_id=0, urgency=1, actions=(),
+             icon="phone-apple-iphone-symbolic", category=None):
+        """actions: (key, label) pairs shown as buttons; the key "default" is a
+        click on the notification itself."""
         log.info("[%s] %s: %s", app_name, summary, body.replace("\n", " | "))
         if not self.iface:
             return 0
         flat = [s for pair in actions for s in pair]
+        hints = {"urgency": dbus.Byte(urgency)}
+        if category:
+            hints["category"] = dbus.String(category)
         try:
             return int(self.iface.Notify(
-                app_name, dbus.UInt32(replaces_id), "phone-apple-iphone-symbolic",
+                app_name, dbus.UInt32(replaces_id), icon,
                 summary, GLib.markup_escape_text(body), dbus.Array(flat, signature="s"),
-                {"urgency": dbus.Byte(urgency)}, dbus.Int32(-1)))
+                hints, dbus.Int32(-1)))
         except dbus.DBusException as e:
             log.warning("Notify failed: %s", e)
             return 0
@@ -151,7 +216,7 @@ class DaemonService(dbus.service.Object):
 
     @dbus.service.method(SVC_NAME, in_signature="", out_signature="a(sssx)")
     def GetRecent(self):
-        return dbus.Array(list(self.app.recent), signature="(sssx)")
+        return dbus.Array(self.app.history(limit=RECENT_MAX), signature="(sssx)")
 
     @dbus.service.method(SVC_NAME, in_signature="", out_signature="")
     def StartPairing(self):
@@ -199,6 +264,34 @@ class DaemonService(dbus.service.Object):
 
     @dbus.service.signal(SVC_NAME, signature="i")
     def BatteryChanged(self, percentage):
+        pass
+
+    # -- settings, muted apps and history -----------------------------------
+    @dbus.service.method(SVC_NAME, in_signature="", out_signature="a{sv}")
+    def GetSettings(self):
+        return self.app.settings_dict()
+
+    @dbus.service.method(SVC_NAME, in_signature="sv", out_signature="")
+    def SetSetting(self, key, value):
+        if not self.app.set_setting(str(key), value):
+            raise dbus.exceptions.DBusException(
+                f"Unknown setting {key!r}", name=SVC_NAME + ".Error.Failed")
+
+    @dbus.service.method(SVC_NAME, in_signature="sb", out_signature="")
+    def SetAppMuted(self, app, muted):
+        self.app.set_app_muted(str(app), bool(muted))
+
+    @dbus.service.method(SVC_NAME, in_signature="", out_signature="a(sb)")
+    def GetApps(self):
+        """Apps seen in the history (newest first) and muted apps, with their muted state."""
+        return dbus.Array(self.app.apps(), signature="(sb)")
+
+    @dbus.service.method(SVC_NAME, in_signature="su", out_signature="a(sssx)")
+    def GetHistory(self, query, limit):
+        return dbus.Array(self.app.history(str(query), int(limit)), signature="(sssx)")
+
+    @dbus.service.signal(SVC_NAME, signature="a{sv}")
+    def SettingsChanged(self, settings):
         pass
 
 
@@ -295,6 +388,7 @@ class AncsSession:
         self.timeout_id = None
         self.events = {}            # uid -> (category, flags)
         self.desktop_ids = {}       # uid -> desktop notification id
+        self.logged = set()         # uids already added to the history
         self.waiting_for_app = {}   # app_id -> [(uid, attrs)]
         self.ready = False
         self.blocked = False   # connected, but the iPhone won't share notifications
@@ -377,6 +471,8 @@ class AncsSession:
     def close(self):
         self.closed = True
         self._cancel_timeout()
+        for uid in self.events:
+            self.app.stop_ringing((self.dev_path, uid))
         if self.retry_id:
             GLib.source_remove(self.retry_id)
             self.retry_id = None
@@ -396,7 +492,11 @@ class AncsSession:
         log.debug("NS event=%d flags=%#x cat=%d uid=%d", event, flags, category, uid)
         if event == EVT_REMOVED:
             self.events.pop(uid, None)
-            self.app.notifier.close(self.desktop_ids.pop(uid, 0))
+            self.logged.discard(uid)
+            self.app.stop_ringing((self.dev_path, uid))
+            desktop_id = self.desktop_ids.pop(uid, 0)
+            self.app.links.pop(desktop_id, None)
+            self.app.notifier.close(desktop_id)
             return
         if event == EVT_ADDED and flags & FLAG_PREEXISTING and not self.app.args.show_existing:
             return
@@ -414,6 +514,7 @@ class AncsSession:
         if action is None or uid is None or self.closed:
             return False
         log.info("Performing %s action on notification %d", key, uid)
+        self.app.stop_ringing((self.dev_path, uid))
         self.cp.WriteValue(
             dbus.Array(struct.pack("<BIB", CMD_PERFORM_ACTION, uid, action), signature="y"),
             {"type": dbus.String("request")}, reply_handler=lambda: None,
@@ -535,18 +636,37 @@ class AncsSession:
         body = "\n".join(s for s in (attrs.get(ATTR_SUBTITLE, "").strip(),
                                     attrs.get(ATTR_MESSAGE, "").strip()) if s)
         summary = f"{app_name}: {title}" if title and title != app_name else app_name
-        urgency = 2 if category == CATEGORY_INCOMING_CALL or flags & FLAG_IMPORTANT else 1
-        actions = []
-        if flags & FLAG_POSITIVE_ACTION:
-            actions.append(("positive", attrs.get(ATTR_POSITIVE_LABEL, "").strip() or "Open"))
-        if flags & FLAG_NEGATIVE_ACTION:
-            actions.append(("negative", attrs.get(ATTR_NEGATIVE_LABEL, "").strip() or "Clear"))
-        self.desktop_ids[uid] = self.app.notifier.show(
-            app_name, summary, body, self.desktop_ids.get(uid, 0), urgency, actions)
-        self.app.on_notification(app_name, title, body)
-        if len(self.desktop_ids) > 500:  # bound memory for notifications never removed
-            for old in list(self.desktop_ids)[:100]:
-                del self.desktop_ids[old]
+        is_call = category == CATEGORY_INCOMING_CALL
+        muted = self.app.is_muted(app_name, app_id)
+        is_new = uid not in self.logged
+        self.logged.add(uid)
+        if muted:
+            log.debug("Muted: [%s] %s", app_name, summary)
+        else:
+            urgency = 2 if is_call or flags & FLAG_IMPORTANT else 1
+            actions = []
+            link = self.app.link_for(app_id, app_name)
+            if link:
+                actions.append(("default", "Open"))
+            if flags & FLAG_POSITIVE_ACTION:
+                actions.append(("positive", attrs.get(ATTR_POSITIVE_LABEL, "").strip() or "Open"))
+            if flags & FLAG_NEGATIVE_ACTION:
+                actions.append(("negative", attrs.get(ATTR_NEGATIVE_LABEL, "").strip() or "Clear"))
+            desktop_id = self.app.notifier.show(
+                app_name, summary, body, self.desktop_ids.get(uid, 0), urgency, actions,
+                icon="call-start-symbolic" if is_call else "phone-apple-iphone-symbolic",
+                category="call.incoming" if is_call else None)
+            self.desktop_ids[uid] = desktop_id
+            if link and desktop_id:
+                self.app.links[desktop_id] = link
+            if is_call and is_new:
+                self.app.start_ringing((self.dev_path, uid))
+        if is_new:
+            self.app.on_notification(app_name, title, body, app_id, muted)
+        if len(self.logged) > 500:  # bound memory for notifications never removed
+            for old in list(self.logged)[:100]:
+                self.logged.discard(old)
+                self.desktop_ids.pop(old, None)
                 self.events.pop(old, None)
 
 
@@ -792,7 +912,33 @@ class App:
         self.sessions = {}                          # dev_path -> AncsSession
         self.media_sessions = {}                    # dev_path -> AmsSession
         self.app_names = {}
-        self.recent = collections.deque(maxlen=RECENT_MAX)
+        self.settings = self._load_settings()
+        self.recent = collections.deque(
+            (tuple(h) for h in load_json(HISTORY_FILE, []) if isinstance(h, list) and len(h) == 6),
+            maxlen=HISTORY_MAX)   # (app, title, body, ts, app_id, muted), newest first
+        self.history_save_id = None
+        self.links = {}           # desktop notification id -> URL
+        self.ringing = {}         # (dev_path, uid) -> canberra-gtk-play process
+        self.battery_alerted = set()
+        self.away_id = None
+        self.away_attempts = 0
+        self.locked_for_away = False
+        self.dnd_held = collections.Counter()   # app -> notifications held during DND
+        self.notif_settings = None
+        try:
+            self.notif_settings = Gio.Settings.new("org.gnome.desktop.notifications")
+            self.dnd = not self.notif_settings.get_boolean("show-banners")
+            self.notif_settings.connect("changed::show-banners", self._on_dnd_changed)
+        except Exception as e:  # schema missing outside GNOME
+            log.debug("No GNOME notification settings: %s", e)
+            self.dnd = False
+        self.screensaver = None
+        try:
+            self.screensaver = dbus.Interface(
+                session_bus.get_object("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver",
+                                       introspect=False), "org.gnome.ScreenSaver")
+        except dbus.DBusException as e:
+            log.debug("No screensaver service: %s", e)
         self.known = self._load_known()
         self.pairing = False
         self.pair_timeout_id = None
@@ -820,6 +966,7 @@ class App:
 
     def on_session_ready(self, session):
         self.remember(session.dev_path)
+        self._phone_returned(session.dev_path)
         if self.pairing:
             self.notifier.show("iPhone", f"Connected to {self.device_name(session.dev_path)}",
                                "iPhone notifications will now show up here.")
@@ -827,9 +974,182 @@ class App:
         self.emit_state()
 
     def _on_notification_action(self, desktop_id, key):
+        if key == "default":
+            url = self.links.pop(desktop_id, None)
+            if url:
+                log.info("Opening %s", url)
+                try:
+                    Gio.AppInfo.launch_default_for_uri(url, None)
+                except GLib.Error as e:
+                    log.warning("Could not open %s: %s", url, e.message)
+            return
         for session in self.sessions.values():
             if session.perform_action(desktop_id, key):
                 return
+
+    # -- settings -----------------------------------------------------------
+    def _load_settings(self):
+        settings = dict(DEFAULT_SETTINGS)
+        stored = load_json(SETTINGS_FILE, {})
+        if isinstance(stored, dict):
+            settings.update({k: v for k, v in stored.items() if k in DEFAULT_SETTINGS})
+        return settings
+
+    def settings_dict(self):
+        d = {k: dbus.Boolean(bool(self.settings[k])) for k in BOOL_SETTINGS}
+        d["muted_apps"] = dbus.Array([str(a) for a in self.settings["muted_apps"]], signature="s")
+        return dbus.Dictionary(d, signature="sv")
+
+    def _settings_changed(self):
+        save_json(SETTINGS_FILE, self.settings)
+        if self.service:
+            self.service.SettingsChanged(self.settings_dict())
+
+    def set_setting(self, key, value):
+        if key not in BOOL_SETTINGS:
+            return False
+        self.settings[key] = bool(value)
+        log.info("Setting %s = %s", key, self.settings[key])
+        if key == "battery_alerts":
+            self.battery_alerted.clear()
+            self._check_battery(self.battery())
+        elif key == "lock_when_away" and not value:
+            self._stop_away_check()
+        elif key == "ringtone" and not value:
+            for key_ in list(self.ringing):
+                self.stop_ringing(key_)
+        self._settings_changed()
+        return True
+
+    def is_muted(self, app_name, app_id=""):
+        muted = self.settings["muted_apps"]
+        return app_name in muted or (app_id and app_id in muted)
+
+    def set_app_muted(self, app, muted):
+        apps = [a for a in self.settings["muted_apps"] if a != app]
+        if muted:
+            apps.append(app)
+        self.settings["muted_apps"] = sorted(apps, key=str.casefold)
+        log.info("%s %s", "Muted" if muted else "Unmuted", app)
+        self._settings_changed()
+
+    def apps(self):
+        seen = []
+        for app, *_ in self.recent:
+            if app not in seen:
+                seen.append(app)
+        for app in self.settings["muted_apps"]:
+            if app not in seen:
+                seen.append(app)
+        return [(app, self.is_muted(app)) for app in seen]
+
+    def link_for(self, app_id, app_name):
+        links = self.settings.get("links") or {}
+        return links.get(app_id) or links.get(app_name) or WEB_LINKS.get(app_id)
+
+    # -- history ------------------------------------------------------------
+    def history(self, query="", limit=0):
+        q = query.casefold()
+        out = []
+        for app, title, body, ts, _app_id, _muted in self.recent:
+            if q and q not in f"{app}\n{title}\n{body}".casefold():
+                continue
+            out.append((app, title, body, dbus.Int64(ts)))
+            if limit and len(out) >= limit:
+                break
+        return out
+
+    def _save_history_soon(self):
+        if not self.history_save_id:
+            self.history_save_id = GLib.timeout_add_seconds(HISTORY_SAVE_DELAY_S, self._save_history)
+
+    def _save_history(self):
+        self.history_save_id = None
+        try:
+            save_json(HISTORY_FILE, [list(h) for h in self.recent])
+        except OSError as e:
+            log.warning("Could not save history: %s", e)
+        return False
+
+    # -- Do Not Disturb summary ----------------------------------------------
+    def _on_dnd_changed(self, settings, _key):
+        dnd = not settings.get_boolean("show-banners")
+        if dnd == self.dnd:
+            return
+        self.dnd = dnd
+        if dnd or not self.dnd_held:
+            self.dnd_held.clear()
+            return
+        total = sum(self.dnd_held.values())
+        apps = ", ".join(f"{app} ({n})" if n > 1 else app
+                         for app, n in self.dnd_held.most_common(6))
+        self.dnd_held.clear()
+        self.notifier.show("iPhone", f"{total} iPhone notification{'s' if total != 1 else ''} "
+                           "while Do Not Disturb was on", apps)
+
+    # -- incoming call ringtone ---------------------------------------------
+    def start_ringing(self, key):
+        if not self.settings["ringtone"] or self.dnd or key in self.ringing:
+            return
+        try:
+            proc = subprocess.Popen(
+                ["canberra-gtk-play", "-i", "phone-incoming-call", "-d", "iPhone call",
+                 "-l", "30"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log.debug("No ringtone: %s", e)
+            return
+        self.ringing[key] = proc
+        GLib.timeout_add_seconds(RING_MAX_S, lambda: self.stop_ringing(key) and False)
+
+    def stop_ringing(self, key):
+        proc = self.ringing.pop(key, None)
+        if proc and proc.poll() is None:
+            proc.terminate()
+        return False
+
+    # -- lock the screen when the phone leaves -------------------------------
+    def _phone_dropped(self):
+        """The phone disconnected: a moment's drop is common, so only treat it as
+        gone if it can't be reached for about a minute."""
+        if not self.settings["lock_when_away"] or not self.powered or self.away_id:
+            return
+        if self._phone_path():
+            return  # another iPhone is still connected
+        log.info("iPhone dropped; checking whether it is still nearby")
+        self.away_attempts = 0
+        self.away_id = GLib.timeout_add_seconds(AWAY_CHECK_S, self._away_check)
+
+    def _away_check(self):
+        if self._phone_path():
+            self.away_id = None
+            return False
+        self.away_attempts += 1
+        if self.away_attempts < AWAY_ATTEMPTS:
+            self._reconnect()
+            return True
+        self.away_id = None
+        if not self.settings["lock_when_away"] or not self.powered:
+            return False
+        try:
+            if self.screensaver and not self.screensaver.GetActive():
+                log.info("iPhone is out of range; locking the screen")
+                self.locked_for_away = True
+                self.screensaver.Lock()
+        except dbus.DBusException as e:
+            log.warning("Could not lock the screen: %s", e)
+        return False
+
+    def _stop_away_check(self):
+        if self.away_id:
+            GLib.source_remove(self.away_id)
+            self.away_id = None
+
+    def _phone_returned(self, dev_path):
+        self._stop_away_check()
+        if self.locked_for_away:
+            self.locked_for_away = False
+            self.notifier.show("iPhone", f"{self.device_name(dev_path)} is back",
+                               "The screen was locked while your iPhone was away.")
 
     # -- media and battery --------------------------------------------------
     def _media_session(self):
@@ -875,12 +1195,37 @@ class App:
             return -1
 
     def emit_battery(self):
+        percentage = self.battery()
+        self._check_battery(percentage)
         if self.service:
-            self.service.BatteryChanged(dbus.Int32(self.battery()))
+            self.service.BatteryChanged(dbus.Int32(percentage))
 
-    def on_notification(self, app_name, title, body):
+    def _check_battery(self, percentage):
+        if percentage < 0:
+            return
+        for level in BATTERY_ALERTS:
+            if percentage > level + BATTERY_REARM:
+                self.battery_alerted.discard(level)
+        if not self.settings["battery_alerts"]:
+            return
+        due = [level for level in BATTERY_ALERTS
+               if percentage <= level and level not in self.battery_alerted]
+        if not due:
+            return
+        self.battery_alerted.update(due)
+        lowest = min(due)
+        self.notifier.show(
+            "iPhone", f"iPhone battery at {percentage}%",
+            "Charge your iPhone soon." if lowest > 10 else "Your iPhone is almost out of charge.",
+            urgency=2 if lowest <= 10 else 1,
+            icon=f"battery-level-{max(0, percentage // 10 * 10)}-symbolic")
+
+    def on_notification(self, app_name, title, body, app_id="", muted=False):
         ts = int(time.time())
-        self.recent.appendleft((app_name, title, body, ts))
+        self.recent.appendleft((app_name, title, body, ts, app_id, bool(muted)))
+        self._save_history_soon()
+        if self.dnd and not muted:
+            self.dnd_held[app_name] += 1
         if self.service:
             self.service.NotificationReceived(app_name, title, body, dbus.Int64(ts))
 
@@ -1007,9 +1352,12 @@ class App:
             self.on_media_changed()
         session = self.sessions.pop(dev_path, None)
         if session:
+            was_ready = session.ready
             session.close()
             log.info("Disconnected from %s", dev_path)
             self.emit_state()
+            if was_ready:
+                self._phone_dropped()
 
     # -- D-Bus signal handlers -------------------------------------------
     def _on_ifaces_added(self, path, ifaces):
@@ -1068,6 +1416,7 @@ class App:
             self._reconnect()
         else:
             log.info("Bluetooth turned off; waiting")
+            self._stop_away_check()
             self.stop_pairing()
             for dev_path in list(self.sessions):
                 self.drop_session(dev_path)
@@ -1150,6 +1499,11 @@ Ready to pair. On your iPhone:
 
     def _cleanup(self):
         self.stop_pairing()
+        for key in list(self.ringing):
+            self.stop_ringing(key)
+        if self.history_save_id:
+            GLib.source_remove(self.history_save_id)
+            self._save_history()
         try:
             dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path),
                            "org.bluez.LEAdvertisingManager1").UnregisterAdvertisement(Advertisement.PATH)
@@ -1197,14 +1551,32 @@ def ask_running_daemon_for_media(command):
         print(f"iPhone battery: {battery}%")
 
 
+def print_history(query):
+    """Reads the saved history directly, so it works without the service."""
+    q = (query or "").casefold()
+    shown = 0
+    for app, title, body, ts, _app_id, muted in load_json(HISTORY_FILE, []):
+        text = " — ".join(x for x in (title, body.replace("\n", " ")) if x)
+        if q and q not in f"{app}\n{title}\n{body}".casefold():
+            continue
+        when = time.strftime("%b %d %H:%M", time.localtime(ts))
+        print(f"{when}  {app}{' (muted)' if muted else ''}: {text}")
+        shown += 1
+    if not shown:
+        print(f"No notifications matching {query!r}." if q else "No notifications yet.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Mirror iPhone notifications to the desktop and control its music "
                     "(ANCS and AMS over BLE).")
     parser.add_argument("command", nargs="?", default="run",
-                        choices=["run", "pair", "media", *MEDIA_COMMANDS], metavar="command",
-                        help="'run' (default) the daemon, 'pair' an iPhone, 'media' to show what "
-                             "is playing, or a playback command: " + ", ".join(MEDIA_COMMANDS))
+                        choices=["run", "pair", "media", "history", *MEDIA_COMMANDS],
+                        metavar="command",
+                        help="'run' (default) the daemon, 'pair' an iPhone, 'history [TEXT]' for "
+                             "past notifications, 'media' to show what is playing, or a playback "
+                             "command: " + ", ".join(MEDIA_COMMANDS))
+    parser.add_argument("query", nargs="?", help="with 'history': only show notifications containing this")
     parser.add_argument("--name", help="name shown on the iPhone (max 8 chars; default: adapter alias)")
     parser.add_argument("--adapter", help="Bluetooth adapter, e.g. hci0")
     parser.add_argument("--show-existing", action="store_true",
@@ -1216,6 +1588,11 @@ def main():
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 
+    if args.command == "history":
+        print_history(args.query)
+        return
+    if args.query:
+        parser.error("only 'history' takes a second argument")
     if args.command == "media" or args.command in MEDIA_COMMANDS:
         ask_running_daemon_for_media(args.command)
         return

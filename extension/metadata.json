@@ -1,9 +1,11 @@
 {
   "uuid": "iphone-notify@arjun",
-  "name": "iPhone Notifications",
-  "description": "Mirror iPhone notifications to the desktop and control its music over Bluetooth (ANCS + AMS). Top-bar menu with now playing, playback and volume controls and phone battery; Quick Settings tile to toggle and pair. Requires the iphone-notify service.",
+  "name": "iPhone Notify",
+  "description": "Your iPhone's notifications, music and battery on the desktop over Bluetooth (ANCS + AMS). Top-bar menu with now playing, playback and volume controls, battery, recent notifications and settings; Quick Settings tile to toggle and pair. Requires the iphone-notify service.",
   "shell-version": [
     "50",
     "51"
-  ]
+  ],
+  "url": "https://github.com/voidrlm/iphone-notify",
+  "version-name": "1.0"
 }

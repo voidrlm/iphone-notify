@@ -101,3 +101,14 @@
     spacing: 10px;
     padding-top: 2px;
 }
+
+.iphone-notify-panel-battery {
+    font-size: 0.85em;
+    font-feature-settings: "tnum";
+    padding-left: 2px;
+}
+
+.iphone-notify-battery-low {
+    color: #e66100;
+    font-weight: bold;
+}
